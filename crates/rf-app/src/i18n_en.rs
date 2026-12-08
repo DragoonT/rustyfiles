@@ -2997,4 +2997,17 @@ pub const EN: &[(&str, &str)] = &[
     ("Mono", "Mono"),
     ("Etiketler (ad, sanatçı, kapak)", "Tags (title, artist, cover)"),
     ("Koru", "Keep"),
+    // SFTP (issue 1379): English in both places, the Turkish is for the maintainer
+    ("SFTP server is waiting for an answer", "SFTP server is waiting for an answer"),
+    ("This SFTP folder can only be browsed", "This SFTP folder can only be browsed"),
+    ("Opening, copying and changing files on an SFTP server come in a later version.", "Opening, copying and changing files on an SFTP server come in a later version."),
+    ("rustyfiles has not connected to {server} before and cannot tell that it is the server it claims to be. Its key:", "rustyfiles has not connected to {server} before and cannot tell that it is the server it claims to be. Its key:"),
+    ("Trust it only if this is the server's fingerprint. Trusted, it is added to known_hosts, as ssh does.", "Trust it only if this is the server's fingerprint. Trusted, it is added to known_hosts, as ssh does."),
+    ("Trust this server?", "Trust this server?"),
+    ("The password was not accepted. Try again.", "The password was not accepted. Try again."),
+    ("None of your SSH keys was accepted. The password is used for this connection only and is not saved.", "None of your SSH keys was accepted. The password is used for this connection only and is not saved."),
+    ("the server's key is no longer known", "the server's key is no longer known"),
+    ("The key of {host} differs from the one in known_hosts; not connected", "The key of {host} differs from the one in known_hosts; not connected"),
+    ("SFTP connection", "SFTP connection"),
+    ("invalid SFTP address", "invalid SFTP address"),
 ];
