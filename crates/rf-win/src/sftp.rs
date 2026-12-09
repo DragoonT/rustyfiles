@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rf_core::{Entry, EntryKind};
-use russh::client;
+use russh::MethodKind;
+use russh::client::{self, AuthResult};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey};
 use russh_sftp::client::SftpSession;
 
@@ -91,8 +92,9 @@ impl SftpUrl {
 pub enum Question {
     /// The server's key is not in known_hosts: trust it ([`trust`]) or not. `fingerprint` is SHA-256, as `ssh` prints it.
     UnknownKey { target: String, algorithm: String, fingerprint: String },
-    /// No key was taken: a password for `target`, `wrong` when the one typed was refused.
-    Password { target: String, wrong: bool },
+    /// No key was taken: a password for `target`, `wrong` when the one typed was refused. `keys`: one of the user's keys was
+    /// offered and refused (without, the user has none the app could offer: what the question says is not the same).
+    Password { target: String, wrong: bool, keys: bool },
 }
 
 const MARK: &str = "\u{1}sftp:";
@@ -101,7 +103,7 @@ impl Question {
     pub fn encode(&self) -> String {
         match self {
             Question::UnknownKey { target, algorithm, fingerprint } => format!("{MARK}key\n{target}\n{algorithm}\n{fingerprint}"),
-            Question::Password { target, wrong } => format!("{MARK}pw{}\n{target}", u8::from(*wrong)),
+            Question::Password { target, wrong, keys } => format!("{MARK}pw{}{}\n{target}", u8::from(*wrong), u8::from(*keys)),
         }
     }
 
@@ -115,7 +117,11 @@ impl Question {
                 algorithm: lines.next()?.to_string(),
                 fingerprint: lines.next()?.to_string(),
             }),
-            kind @ ("pw0" | "pw1") => Some(Question::Password { target: lines.next()?.to_string(), wrong: kind == "pw1" }),
+            kind @ ("pw00" | "pw01" | "pw10" | "pw11") => Some(Question::Password {
+                target: lines.next()?.to_string(),
+                wrong: kind.as_bytes()[2] == b'1',
+                keys: kind.as_bytes()[3] == b'1',
+            }),
             _ => None,
         }
     }
@@ -262,17 +268,28 @@ async fn connect(u: &SftpUrl) -> std::io::Result<Conn> {
         (Ok(_), KeyCheck::NotYet) => return Err(fail(crate::tr::tr("SFTP connection"))),
     };
     let user = u.user_name();
-    if !sign_in(&mut handle, &user).await {
+    let signed = sign_in(&mut handle, &user).await;
+    if !signed.done {
+        // A server that does not take a password (one that takes only keys) is not asked for one that cannot work: it says so
+        // (a server with only keys allowed asked for a password, PR 1490)
+        if !signed.password {
+            let msg = if signed.keys {
+                "{host} accepts only SSH keys, and none of yours was accepted"
+            } else {
+                "{host} accepts only SSH keys, and none was found in the SSH agent or in .ssh"
+            };
+            return Err(fail(crate::tr::tr(msg).replace("{host}", &u.host)));
+        }
         // the password is taken out here: a refused one is not tried again
         let typed = passwords().lock().unwrap().remove(&target);
         match typed {
             Some(pw) => {
                 let ok = handle.authenticate_password(user.as_str(), pw).await.map_err(|e| fail(e.to_string()))?.success();
                 if !ok {
-                    return Err(asked(Question::Password { target, wrong: true }));
+                    return Err(asked(Question::Password { target, wrong: true, keys: signed.keys }));
                 }
             }
-            None => return Err(asked(Question::Password { target, wrong: false })),
+            None => return Err(asked(Question::Password { target, wrong: false, keys: signed.keys })),
         }
     }
     let channel = handle.channel_open_session().await.map_err(|e| fail(e.to_string()))?;
@@ -282,32 +299,63 @@ async fn connect(u: &SftpUrl) -> std::io::Result<Conn> {
     Ok(Conn { _handle: handle, sftp })
 }
 
-/// Signs in with a key: the agent's, then the files' without a passphrase. Whether one was taken.
-async fn sign_in(handle: &mut client::Handle<Client>, user: &str) -> bool {
+/// How signing in with keys went: `done` when one was taken; else `keys` when one was offered at all, and `password` when the
+/// server still lists a password among the ways in.
+struct SignedIn {
+    done: bool,
+    keys: bool,
+    password: bool,
+}
+
+impl SignedIn {
+    /// Takes in one answer of the server: signed in, or the ways in it still allows.
+    fn take(&mut self, r: AuthResult) {
+        match r {
+            AuthResult::Success => self.done = true,
+            AuthResult::Failure { remaining_methods, .. } => self.password = remaining_methods.contains(&MethodKind::Password),
+        }
+    }
+}
+
+/// Signs in with a key: the agent's, then the files' without a passphrase.
+async fn sign_in(handle: &mut client::Handle<Client>, user: &str) -> SignedIn {
+    // (a password is assumed allowed until the server says otherwise: one that never answers with its list is still asked)
+    let mut s = SignedIn { done: false, keys: false, password: true };
+    // "none" first: its refusal is the list of the ways in the server takes
+    if let Ok(r) = handle.authenticate_none(user).await {
+        s.take(r);
+        if s.done {
+            return s;
+        }
+    }
     let rsa_hash = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
     if let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_named_pipe(AGENT_PIPE).await
         && let Ok(ids) = agent.request_identities().await
     {
         for id in ids {
             let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = id else { continue };
-            if let Ok(r) = handle.authenticate_publickey_with(user, key, rsa_hash, &mut agent).await
-                && r.success()
-            {
-                return true;
+            s.keys = true;
+            if let Ok(r) = handle.authenticate_publickey_with(user, key, rsa_hash, &mut agent).await {
+                s.take(r);
+                if s.done {
+                    return s;
+                }
             }
         }
     }
-    let Ok(dir) = ssh_dir() else { return false };
+    let Ok(dir) = ssh_dir() else { return s };
     for name in KEY_FILES {
         // (a key with a passphrase is left to the agent, which asks for it itself)
         let Ok(key) = russh::keys::load_secret_key(dir.join(name), None) else { continue };
-        if let Ok(r) = handle.authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash)).await
-            && r.success()
-        {
-            return true;
+        s.keys = true;
+        if let Ok(r) = handle.authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash)).await {
+            s.take(r);
+            if s.done {
+                return s;
+            }
         }
     }
-    false
+    s
 }
 
 /// The kept connection to `u`'s server, or a new one.
@@ -321,16 +369,29 @@ async fn conn(u: &SftpUrl) -> std::io::Result<Arc<Conn>> {
     Ok(c)
 }
 
+/// What a server's refusal says, once: OpenSSH sends the status's own name as its message, which russh-sftp prints after the
+/// name ("Permission denied: Permission denied", PR 1490).
+fn says(e: &russh_sftp::client::error::Error) -> String {
+    match e {
+        russh_sftp::client::error::Error::Status(st) => {
+            let code = st.status_code.to_string();
+            let msg = st.error_message.trim();
+            if msg.is_empty() || msg.eq_ignore_ascii_case(&code) { code } else { format!("{code}: {msg}") }
+        }
+        e => e.to_string(),
+    }
+}
+
 /// `/~` and `/~/…` on the server's home folder.
 async fn real_path(sftp: &SftpSession, path: &str) -> std::io::Result<String> {
     let Some(rest) = path.strip_prefix("/~").filter(|r| r.is_empty() || r.starts_with('/')) else { return Ok(path.to_string()) };
-    let home = sftp.canonicalize(".").await.map_err(|e| fail(e.to_string()))?;
+    let home = sftp.canonicalize(".").await.map_err(|e| fail(says(&e)))?;
     Ok(format!("{}{rest}", home.trim_end_matches('/')))
 }
 
 async fn list_on(sftp: &SftpSession, path: &str) -> std::io::Result<Vec<Entry>> {
     let dir = real_path(sftp, path).await?;
-    let read = sftp.read_dir(dir.as_str()).await.map_err(|e| fail(format!("{dir}: {e}")))?;
+    let read = sftp.read_dir(dir.as_str()).await.map_err(|e| fail(format!("{dir}: {}", says(&e))))?;
     let mut out = Vec::new();
     for e in read {
         let name = e.file_name();
@@ -438,10 +499,23 @@ mod tests {
     fn a_question_survives_the_error_text_it_travels_in() {
         let key = Question::UnknownKey { target: "me@h:22".into(), algorithm: "ssh-ed25519".into(), fingerprint: "SHA256:abc+/=".into() };
         assert_eq!(Question::decode(&key.encode()), Some(key));
-        let pw = Question::Password { target: "me@h:2222".into(), wrong: true };
-        assert_eq!(Question::decode(&pw.encode()), Some(pw));
+        for (wrong, keys) in [(false, false), (false, true), (true, false), (true, true)] {
+            let pw = Question::Password { target: "me@h:2222".into(), wrong, keys };
+            assert_eq!(Question::decode(&pw.encode()), Some(pw));
+        }
         assert_eq!(Question::decode("Permission denied"), None);
         assert_eq!(Question::decode(&format!("{MARK}what\nx")), None);
+    }
+
+    #[test]
+    fn a_refusal_whose_message_is_its_name_says_it_once() {
+        use russh_sftp::client::error::Error;
+        use russh_sftp::protocol::{Status, StatusCode};
+        let st = |m: &str| Error::Status(Status { id: 1, status_code: StatusCode::PermissionDenied, error_message: m.into(), language_tag: "en".into() });
+        assert_eq!(says(&st("Permission denied")), "Permission denied");
+        assert_eq!(says(&st("")), "Permission denied");
+        assert_eq!(says(&st("quota reached")), "Permission denied: quota reached");
+        assert_eq!(says(&Error::Timeout), "Timeout");
     }
 
     #[test]
@@ -465,9 +539,9 @@ mod tests {
         assert_eq!(again.len(), entries.len());
     }
 
-    /// The whole way in, against three local servers with known_hosts and keys of a home of their own (USERPROFILE set to a test
+    /// The whole way in, against four local servers with known_hosts and keys of a home of their own (USERPROFILE set to a test
     /// folder): RF_SFTP_FLOW=1, user `tester`; 127.0.0.1:2222 takes the home's id_ed25519, :2223 only the password `pw-test`, :2224
-    /// has a key of its own. Each server's key must be unknown at the start.
+    /// has a key of its own, :2225 takes only a key that is not the home's. Each server's key must be unknown at the start.
     #[test]
     fn live_way_in() {
         if std::env::var("RF_SFTP_FLOW").is_err() {
@@ -489,13 +563,19 @@ mod tests {
         let url = "sftp://tester@127.0.0.1:2223/";
         let Some(Question::UnknownKey { target, fingerprint, .. }) = question(url) else { panic!("asked about the key") };
         trust(&target, &fingerprint).unwrap();
-        assert_eq!(question(url), Some(Question::Password { target: target.clone(), wrong: false }));
+        assert_eq!(question(url), Some(Question::Password { target: target.clone(), wrong: false, keys: true }));
         set_password(&target, "nope".into());
-        assert_eq!(question(url), Some(Question::Password { target: target.clone(), wrong: true }));
-        assert_eq!(question(url), Some(Question::Password { target: target.clone(), wrong: false }), "a refused password is not kept");
+        assert_eq!(question(url), Some(Question::Password { target: target.clone(), wrong: true, keys: true }));
+        assert_eq!(question(url), Some(Question::Password { target: target.clone(), wrong: false, keys: true }), "a refused password is not kept");
         set_password(&target, "pw-test".into());
         assert!(!list(url).expect("list with the password").is_empty());
         assert!(passwords().lock().unwrap().is_empty(), "the password is forgotten once used");
+        // a server that takes only keys, none of them the home's, says so and asks for no password (PR 1490)
+        let url = "sftp://tester@127.0.0.1:2225/";
+        let Some(Question::UnknownKey { target, fingerprint, .. }) = question(url) else { panic!("asked about the key") };
+        trust(&target, &fingerprint).unwrap();
+        let e = list(url).expect_err("refused").to_string();
+        assert!(Question::decode(&e).is_none() && e.contains("accepts only SSH keys, and none of yours"), "{e}");
         // a server whose key is not the one known_hosts has for it is refused, and asks nothing
         let path = known_hosts().unwrap();
         let (_, other) = russh::keys::known_hosts::known_host_keys_path("127.0.0.1", 2222, &path).unwrap().remove(0);
